@@ -2,7 +2,7 @@
   "expo": {
     "name": "KD TAXI",
     "slug": "kd-taxi",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "kd-taxi",
@@ -18,7 +18,7 @@
     },
     "android": {
       "package": "com.kdtaxi.app",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/icon.png",
         "backgroundColor": "#0D0D0D"

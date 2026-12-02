@@ -199,36 +199,15 @@ function chatReadKey(userId: string, rideId: string) {
   return `kd_chat_read:${userId}:${rideId}`;
 }
 
-// Play a beep sound to alert driver of incoming ride
+// Use the same bundled ride alert in the preview and native app.
 async function playRideRequestSound() {
-  if (Platform.OS === "web") {
-    try {
-      const AudioCtx = (window as any).AudioContext || (window as any).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const freqs = [880, 1100, 880, 1100];
-      freqs.forEach((freq, i) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.type = "sine";
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.3, ctx.currentTime + i * 0.2);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.2 + 0.18);
-        osc.start(ctx.currentTime + i * 0.2);
-        osc.stop(ctx.currentTime + i * 0.2 + 0.2);
-      });
-    } catch {}
-    return;
-  }
   try {
     const { createAudioPlayer, setAudioModeAsync } = await import("expo-audio");
     await setAudioModeAsync({ playsInSilentMode: true });
     const player = createAudioPlayer(require("../assets/sounds/ride_alert.wav"));
     player.volume = 1;
     player.play();
-    setTimeout(() => player.remove(), 5000);
+    setTimeout(() => player.remove(), 7000);
   } catch {}
 }
 
