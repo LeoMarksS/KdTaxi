@@ -1,3 +1,5 @@
+import * as Location from "expo-location";
+import type { PickupLocation } from "@/lib/pickup-location";
 import { sessionStorage } from "@/lib/session-storage";
 import { createRideHistoryPager, type HistoryState } from "@/lib/ride-history-pages";
 import { mergeChatMessages, compareChatMessages } from "@/lib/chat-history";
@@ -151,7 +153,7 @@ interface AppContextValue {
   fetchChatHistory: (rideId: string, older?: boolean) => Promise<void>;
   chatPageStateByRide: Record<string, { hasMore: boolean; loading: boolean; error?: string; retryOlder?: boolean }>;
   socket: Socket | null;
-  requestRide: (origin: string, destination: string, payment: "pix" | "dinheiro", vehicleType?: VehicleType, expectedPrice?: number) => Promise<Ride | null>;
+  requestRide: (origin: string, destination: string, payment: "pix" | "dinheiro", vehicleType?: VehicleType, expectedPrice?: number, pickup?: PickupLocation) => Promise<Ride | null>;
   acceptRide: (rideId: string) => Promise<void>;
   declineRide: (rideId: string) => void;
   startRide: (rideId: string) => Promise<boolean>;
@@ -434,45 +436,91 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return () => { cancelled = true; subscription.remove(); };
   }, [user?.id, token, authFetch, setUser]);
 
+  useEffect(() => {
+    if (!isDriverOnline || user?.mode !== "driver" || user.approvalStatus !== "approved" || !token) return;
+    let cancelled = false;
+    let lastSent = 0;
+    let watch: Location.LocationSubscription | undefined;
+
+    let checking = false;
+    const updateTracking = async () => {
+      if (checking || cancelled || AppState.currentState !== "active") return;
+      checking = true;
+      try {
+        const response = await authFetch("/driver/location");
+        const enabled = response.ok && (await response.json()).enabled === true;
+        if (!enabled || cancelled) {
+          watch?.remove();
+          watch = undefined;
+          return;
+        }
+        if (watch) return;
+        const permission = await Location.requestForegroundPermissionsAsync();
+        if (!permission.granted || cancelled) return;
+        const subscription = await Location.watchPositionAsync(
+          { accuracy: Location.Accuracy.Balanced, timeInterval: 25_000, distanceInterval: 0 },
+          ({ coords, timestamp }) => {
+            const now = Date.now();
+            if (cancelled || !isDriverOnlineRef.current || tokenRef.current !== token ||
+                now - timestamp > 60_000 || now - lastSent < 20_000) return;
+            lastSent = now;
+            void authFetch("/driver/location", {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ latitude: coords.latitude, longitude: coords.longitude }),
+            }).then(res => { if (!res.ok) lastSent = 0; }).catch(() => { lastSent = 0; });
+          },
+        );
+        if (cancelled) subscription.remove();
+        else watch = subscription;
+      } catch {
+        // Drivers without current positions can still receive the expanded offer.
+      } finally {
+        checking = false;
+      }
+    };
+    void updateTracking();
+    const appState = AppState.addEventListener("change", state => {
+      if (state === "active") void updateTracking();
+    });
+    const timer = setInterval(() => void updateTracking(), 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      appState.remove();
+      watch?.remove();
+    };
+  }, [authFetch, isDriverOnline, token, user?.mode, user?.approvalStatus]);
+
   const setDriverOnline = useCallback((online: boolean) => {
     if (online && userRef.current?.approvalStatus &&
         userRef.current.approvalStatus !== "approved") return;
+    isDriverOnlineRef.current = online;
     setDriverOnlineState(online);
     AsyncStorage.setItem("kd_driver_online", online ? "true" : "false");
     // Sync online/offline status to server so admin dashboard reflects reality
     const uid = userRef.current?.id;
-    if (uid) {
-      authFetch(`/users/${uid}/availability`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ online }),
-      }).then((res) => {
-        if (!res.ok) {
-          setDriverOnlineState(false);
-          void AsyncStorage.setItem("kd_driver_online", "false");
-        }
-      }).catch(() => {
-        setDriverOnlineState(false);
-        void AsyncStorage.setItem("kd_driver_online", "false");
-      });
-    }
-    if (online) {
-      authFetch(`/rides?scope=active`)
-        .then((r) => (r.ok ? r.json() : []))
-        .then((allRides: Ride[]) => {
-          const currentUser = userRef.current;
-          const waiting = currentUser?.mode === "driver"
-            ? allRides.filter((r) => r.status === "waiting" && matchesDriverVehicle(currentUser, r))
-            : [];
-          if (waiting.length === 0) return;
-          setPendingRides((prev) => {
-            const existingIds = new Set(prev.map((r) => r.id));
-            const fresh = waiting.filter((r) => !existingIds.has(r.id));
-            return fresh.length > 0 ? [...fresh, ...prev] : prev;
-          });
-        })
-        .catch(() => {});
-    }
+    if (!uid) return;
+    void authFetch(`/users/${uid}/availability`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ online }),
+    }).then(async res => {
+      if (!res.ok) throw new Error("availability_failed");
+      if (!online || !isDriverOnlineRef.current || userRef.current?.id !== uid) return;
+      const response = await authFetch("/rides?scope=active").catch(() => null);
+      if (!response?.ok) return;
+      const allRides: Ride[] = await response.json();
+      const currentUser = userRef.current;
+      if (!isDriverOnlineRef.current || currentUser?.id !== uid || currentUser.mode !== "driver") return;
+      setPendingRides(allRides.filter(ride =>
+        ride.status === "waiting" && matchesDriverVehicle(currentUser, ride)));
+    }).catch(() => {
+      if (userRef.current?.id !== uid || isDriverOnlineRef.current !== online) return;
+      isDriverOnlineRef.current = false;
+      setDriverOnlineState(false);
+      void AsyncStorage.setItem("kd_driver_online", "false").catch(() => {});
+    });
   }, [authFetch]);
 
   const updateDriverVehicle = useCallback(async (details: DriverVehicleDetails) => {
@@ -890,6 +938,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     payment: "pix" | "dinheiro",
     vehicleType: VehicleType = "car",
     expectedPrice?: number,
+    pickup?: PickupLocation,
   ): Promise<Ride | null> => {
     if (!user) return null;
     const res = await authFetch(`/request-ride`, {
@@ -897,7 +946,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         clientId: user.id, clientName: user.name, clientPhone: user.phone,
-         clientPhoto: user.photo, origin, destination, payment, vehicleType, expectedPrice,
+         clientPhoto: user.photo, origin, destination, payment, vehicleType, expectedPrice, pickup,
       }),
     });
     if (!res.ok) return null;

@@ -37,14 +37,14 @@ type DriverUser = User & {
   approvalStatus?: 'pending' | 'approved' | 'rejected';
 };
 const apiBase = import.meta.env.VITE_API_URL || 'https://kdtaxi-api.onrender.com/api';
-async function adminRequest(path: string, method: string, body: object): Promise<DriverUser> {
+async function adminRequest<T = DriverUser>(path: string, method: string, body: object): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, {
     method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem(TOKEN_KEY) ?? ''}` },
     body: JSON.stringify(body),
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || 'Não foi possível salvar.');
-  return data as DriverUser;
+  return data as T;
 }
 
 async function adminRead<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -449,6 +449,65 @@ function PricingPage({ notify }: { notify: (message: string, kind?: 'success' | 
   </main>;
 }
 
+interface DispatchSettings {
+  enabled: boolean;
+  groupSize: number;
+  waitSeconds: number;
+}
+
+function RideDispatchSettings({ notify }: { notify: (message: string, kind?: 'success' | 'error') => void }) {
+  const client = useQueryClient();
+  const queryKey = ['ride-dispatch'];
+  const query = useQuery({
+    queryKey,
+    queryFn: () => adminRead<DispatchSettings>('/admin/ride-dispatch'),
+  });
+  const [saving, setSaving] = useState(false);
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const settings = {
+      enabled: form.has('enabled'),
+      groupSize: Number(form.get('groupSize')),
+      waitSeconds: Number(form.get('waitSeconds')),
+    };
+    setSaving(true);
+    try {
+      const saved = await adminRequest<DispatchSettings>('/admin/ride-dispatch', 'PUT', settings);
+      client.setQueryData(queryKey, saved);
+      notify('Configuração de chamadas salva.');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : 'Falha ao salvar a configuração.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+  const settings = query.data;
+  return (
+    <section className="content-panel settings-card">
+      <h2>Chamadas por proximidade</h2>
+      {settings ? (
+        <form className="form-stack" onSubmit={save}>
+          <label className="reset-checkbox">
+            <input name="enabled" type="checkbox" defaultChecked={settings.enabled} />
+            Priorizar motoristas próximos
+          </label>
+          <label>Motoristas por grupo
+            <input name="groupSize" type="number" min={1} max={10} defaultValue={settings.groupSize} required />
+          </label>
+          <label>Espera entre grupos (segundos)
+            <input name="waitSeconds" type="number" min={5} max={120} defaultValue={settings.waitSeconds} required />
+          </label>
+          <p>Ao ampliar a busca, os grupos anteriores continuam com acesso. Por último, a oferta chega aos demais motoristas disponíveis da categoria.</p>
+          <Button type="submit" disabled={saving} testId="button-save-dispatch">Salvar configuração</Button>
+        </form>
+      ) : query.isError ? (
+        <Button onClick={() => void query.refetch()} testId="button-retry-dispatch">Tentar carregar novamente</Button>
+      ) : <p>Carregando configuração…</p>}
+    </section>
+  );
+}
+
 function SettingsPage({ notify }: { notify: (message: string, kind?: 'success' | 'error') => void }) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
@@ -471,6 +530,7 @@ function SettingsPage({ notify }: { notify: (message: string, kind?: 'success' |
     finally { setBusy(false); }
   };
   return <main className="page-enter"><div className="page-heading"><div><h1>Configurações</h1><p>Segurança da conta e preparação para o início da operação.</p></div></div>
+    <RideDispatchSettings notify={notify} />
     <section className="content-panel settings-card"><h2>Alterar minha senha</h2><form className="form-stack" onSubmit={changePassword}>
       <label>Senha atual<input name="currentPassword" type="password" autoComplete="current-password" required /></label>
       <label>Nova senha<input name="newPassword" type="password" autoComplete="new-password" minLength={12} maxLength={72} required /></label>

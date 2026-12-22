@@ -18,7 +18,17 @@ import { addFinanceRoutes } from "../lib/finance-routes";
 
 import { getNightFares, isNightFare, saveNightFares, validNightFares } from "../lib/night-fares";
 
+import {
+  canSeeOffer, distanceSquared, getDispatchSettings, isCoordinates, offerWave,
+  positionMaxAge, saveDispatchSettings, validDispatchSettings,
+  type Coordinates, type OfferPlan,
+} from "../lib/ride-dispatch";
+
 const router = Router();
+const driverPositions = new Map<string, Coordinates & { receivedAt: number }>();
+const notifiedDrivers = new Map<string, Set<string>>();
+const offerPlans = new Map<string, OfferPlan>();
+const offerTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 let socketServer: SocketIOServer | undefined;
 
@@ -771,7 +781,10 @@ router.post("/logout", requireAuth, async (req: Request, res: Response) => {
       }
       if (token) await tx.delete(dbSessions).where(eq(dbSessions.token, token));
     });
-    if (user.mode === "driver") user.isOnline = false;
+    if (user.mode === "driver") {
+      user.isOnline = false;
+      driverPositions.delete(user.id);
+    }
     if (token) {
       sessions.delete(token);
       const sockets = await socketServer?.in(`user:${user.id}`).fetchSockets();
@@ -937,6 +950,7 @@ router.post("/users/:id/availability", requireAuth, async (req: Request, res: Re
     const online = req.body.online === true;
     await db.update(dbUsers).set({ isOnline: online }).where(eq(dbUsers.id, id));
     user.isOnline = online;
+    if (!online) driverPositions.delete(id);
     res.json({ isOnline: isDriverOnline(id) });
   } catch (error) {
     console.error("[availability] Erro ao salvar disponibilidade:");
@@ -1263,7 +1277,11 @@ router.post("/admin/reset-test-data", requireAdmin, resetDataLimiter, async (req
     const removedIds = await clearTestData(scope, clearPricing);
     rides.clear();
     for (const user of users.values()) { user.rating = 0; user.rideCount = 0; }
-    for (const id of removedIds) users.delete(id);
+    for (const rideId of offerPlans.keys()) clearOffer(rideId);
+    for (const id of removedIds) {
+      users.delete(id);
+      driverPositions.delete(id);
+    }
     const removed = new Set(removedIds);
     for (const [token, session] of sessions) if (removed.has(session.userId)) sessions.delete(token);
     if (clearPricing) pricing.clear();
@@ -1411,6 +1429,117 @@ router.post("/admin/users", requireAdmin, async (req: Request, res: Response) =>
 
 // ─── RIDE ENDPOINTS ────────────────────────────────────────────────────────
 
+router.get("/driver/location", requireAuth, async (req, res) => {
+  if (req.authUser!.mode !== "driver" || req.authUser!.approvalStatus !== "approved") {
+    res.sendStatus(403);
+    return;
+  }
+  const { enabled } = await getDispatchSettings();
+  res.json({ enabled });
+});
+
+router.put("/driver/location", requireAuth, (req, res) => {
+  const driver = req.authUser!;
+  if (!isDriverOnline(driver.id)) {
+    res.status(403).json({ error: "Disponível apenas para motoristas online." });
+    return;
+  }
+  if (!isCoordinates(req.body)) {
+    res.status(400).json({ error: "Localização inválida." });
+    return;
+  }
+  const now = Date.now();
+  const previous = driverPositions.get(driver.id);
+  if (!previous || now - previous.receivedAt >= 5_000) {
+    const { latitude, longitude } = req.body as Coordinates;
+    driverPositions.set(driver.id, { latitude, longitude, receivedAt: now });
+    setTimeout(() => {
+      if (driverPositions.get(driver.id)?.receivedAt === now) driverPositions.delete(driver.id);
+    }, positionMaxAge).unref();
+  }
+  res.sendStatus(204);
+});
+
+router.get("/admin/ride-dispatch", requireAdmin, async (_req, res) => {
+  res.json(await getDispatchSettings());
+});
+
+router.put("/admin/ride-dispatch", requireAdmin, async (req, res) => {
+  if (!validDispatchSettings(req.body)) {
+    res.status(400).json({ error: "Use de 1 a 10 motoristas e de 5 a 120 segundos." });
+    return;
+  }
+  await saveDispatchSettings(req.body);
+  res.json(await getDispatchSettings());
+});
+
+function clearOffer(rideId: string) {
+  const timer = offerTimers.get(rideId);
+  if (timer) clearTimeout(timer);
+  offerTimers.delete(rideId);
+  offerPlans.delete(rideId);
+  notifiedDrivers.delete(rideId);
+}
+
+async function notifyOfferedDriver(ride: Ride, driver: User) {
+  if (rides.get(ride.id)?.status !== "waiting") return;
+  socketServer?.to(`user:${driver.id}`).emit("nova_corrida", rideForViewer(ride, driver));
+  if (!driver.pushToken || await isUserForeground(driver.id)) return;
+  if (rides.get(ride.id)?.status !== "waiting" || !isDriverOnline(driver.id)) return;
+  await sendPushNotification(
+    driver.pushToken,
+    "Nova corrida!",
+    `${ride.clientName}: ${ride.origin} → ${ride.destination} · ${ride.vehicleType === "motorcycle" ? "KD MOTO" : "KD CARRO"}`,
+    { type: "new_ride", rideId: ride.id },
+    { channelId: "ride_alerts_v2", sound: "ride_alert.wav" },
+  );
+}
+
+function sendOfferWave(ride: Ride, plan?: OfferPlan) {
+  if (rides.get(ride.id)?.status !== "waiting") { clearOffer(ride.id); return; }
+  const wave = plan ? offerWave(plan) : 0;
+  const lastWave = plan ? Math.ceil(plan.driverIds.length / plan.groupSize) : 0;
+  const waveIds = plan && wave < lastWave
+    ? new Set(plan.driverIds.slice(wave * plan.groupSize, (wave + 1) * plan.groupSize))
+    : undefined;
+  const busy = new Set(Array.from(rides.values()).filter(r =>
+    r.status === "accepted" || r.status === "in_progress").map(r => r.driverId));
+  const notified = notifiedDrivers.get(ride.id) ?? new Set<string>();
+  if (plan) notifiedDrivers.set(ride.id, notified);
+  for (const driver of users.values()) {
+    if (!isDriverOnline(driver.id) || !driverCanTakeRide(driver, ride)) continue;
+    if (plan && (busy.has(driver.id) || (waveIds ? !waveIds.has(driver.id) : notified.has(driver.id)))) continue;
+    if (plan) notified.add(driver.id);
+    void notifyOfferedDriver(ride, driver).catch(() => console.warn("[rides] Falha ao enviar oferta."));
+  }
+  if (plan && wave < lastWave) {
+    const nextAt = plan.startedAt + (wave + 1) * plan.waitSeconds * 1000;
+    const timer = setTimeout(() => sendOfferWave(ride, plan), Math.max(1, nextAt - Date.now()));
+    timer.unref();
+    offerTimers.set(ride.id, timer);
+  } else if (plan) {
+    offerTimers.delete(ride.id);
+    notifiedDrivers.delete(ride.id);
+  }
+}
+
+export async function restoreRideDispatch() {
+  const result = await db.execute(sql`SELECT p.ride_id, p.plan FROM ride_dispatch_plans p
+    JOIN rides r ON r.id=p.ride_id WHERE r.status='waiting'`);
+  for (const row of result.rows) {
+    const ride = rides.get(String(row.ride_id));
+    if (!ride) continue;
+    const plan = row.plan as OfferPlan;
+    offerPlans.set(ride.id, plan);
+    const nextWave = offerWave(plan) + 1;
+    if (nextWave > Math.ceil(plan.driverIds.length / plan.groupSize)) continue;
+    const timer = setTimeout(() => sendOfferWave(ride, plan),
+      Math.max(1, plan.startedAt + nextWave * plan.waitSeconds * 1000 - Date.now()));
+    timer.unref();
+    offerTimers.set(ride.id, timer);
+  }
+}
+
 // POST /request-ride
 router.post("/request-ride", requireAuth, async (req: Request, res: Response) => {
   const { clientId, origin, destination, payment, vehicleType } = req.body as {
@@ -1438,6 +1567,12 @@ router.post("/request-ride", requireAuth, async (req: Request, res: Response) =>
 
   const selectedVehicle: "car" | "motorcycle" =
     vehicleType === "motorcycle" ? "motorcycle" : "car";
+
+  const pickup: unknown = req.body.pickup;
+  if (pickup !== undefined && !isCoordinates(pickup)) {
+    res.status(400).json({ error: "Localização de embarque inválida." });
+    return;
+  }
 
   const requestedAt = new Date();
   const priceResult = await lookupPrice(destination, selectedVehicle, requestedAt);
@@ -1470,6 +1605,7 @@ router.post("/request-ride", requireAuth, async (req: Request, res: Response) =>
     createdAt: requestedAt.toISOString(),
   };
 
+  let offerPlan: OfferPlan | undefined;
   try {
     const created = await db.transaction(async (tx) => {
       const [account] = await tx.select().from(dbUsers).where(eq(dbUsers.id, clientId)).for("update");
@@ -1504,6 +1640,30 @@ router.post("/request-ride", requireAuth, async (req: Request, res: Response) =>
       finishedAt: null,
     });
       await tx.execute(sql`INSERT INTO ride_financials(ride_id,base_cents,fee_cents,rate_bps) VALUES(${ride.id},${financial.baseCents},${financial.feeCents},${financial.rateBps})`);
+      if (isCoordinates(pickup)) {
+        const settings = await getDispatchSettings(tx);
+        if (settings.enabled) {
+          const now = Date.now();
+          const busy = new Set(Array.from(rides.values()).filter(r =>
+            r.status === "accepted" || r.status === "in_progress").map(r => r.driverId));
+          const driverIds = Array.from(driverPositions)
+            .filter(([id, position]) => {
+              const driver = users.get(id);
+              if (now - position.receivedAt > positionMaxAge) {
+                driverPositions.delete(id);
+                return false;
+              }
+              return driver && isDriverOnline(id) && !busy.has(id) && driverCanTakeRide(driver, ride);
+            })
+            .map(([id, position]) => ({ id, distance: distanceSquared(pickup, position) }))
+            .sort((a,b) => a.distance - b.distance || a.id.localeCompare(b.id))
+            .map(candidate => candidate.id);
+          // Keep unlocated drivers in the fallback wave. Coordinates are never persisted.
+          offerPlan = { driverIds, groupSize: settings.groupSize, waitSeconds: settings.waitSeconds, startedAt: now };
+          await tx.execute(sql`INSERT INTO ride_dispatch_plans(ride_id,plan)
+            VALUES(${ride.id},${JSON.stringify(offerPlan)}::jsonb)`);
+        }
+      }
       return true;
     });
     if (created === 'FARE_CHANGED') {
@@ -1519,23 +1679,8 @@ router.post("/request-ride", requireAuth, async (req: Request, res: Response) =>
 
   rides.set(ride.id, ride);
 
-  const io = req.app.get("io");
-  for (const u of users.values()) {
-    if (isDriverOnline(u.id) && driverCanTakeRide(u, ride)) {
-      if (io) io.to(`user:${u.id}`).emit("nova_corrida", rideForViewer(ride, u));
-      if (!u.pushToken) continue;
-      // Em primeiro plano, o Socket.IO já toca o alerta local do aplicativo.
-      // Em segundo plano, enviamos o push com o canal de som personalizado.
-      if (await isUserForeground(u.id)) continue;
-      sendPushNotification(
-        u.pushToken,
-        "Nova corrida!",
-        `${ride.clientName}: ${origin} → ${destination} · ${ride.vehicleType === "motorcycle" ? "KD MOTO" : "KD CARRO"}`,
-        { type: "new_ride", rideId: ride.id },
-        { channelId: "ride_alerts_v2", sound: "ride_alert.wav" },
-      );
-    }
-  }
+  if (offerPlan) offerPlans.set(ride.id, offerPlan);
+  sendOfferWave(ride, offerPlan);
 
   res.json(ride);
 });
@@ -1559,6 +1704,10 @@ router.post("/accept-ride", requireAuth, async (req: Request, res: Response) => 
 
   if (!driverCanTakeRide(driver, ride)) {
     res.status(403).json({ error: "Esta corrida é de outra categoria de veículo" });
+    return;
+  }
+  if (!canSeeOffer(offerPlans.get(ride.id), driver.id)) {
+    res.status(403).json({ error: "Esta corrida ainda não está disponível para você." });
     return;
   }
   if (!isDriverOnline(driver.id)) {
@@ -1622,6 +1771,7 @@ router.post("/accept-ride", requireAuth, async (req: Request, res: Response) => 
   ride.driverVehicleColor = driver.vehicleColor;
   ride.driverVehiclePlate = driver.vehiclePlate;
   ride.status = "accepted";
+  clearOffer(ride.id);
   ride.acceptedAt = acceptedAt.toISOString();
 
   const io = req.app.get("io");
@@ -1792,6 +1942,7 @@ router.post("/cancel-ride", requireAuth, async (req: Request, res: Response) => 
   }
 
   ride.status = "cancelled";
+  clearOffer(ride.id);
   const io = req.app.get("io");
   if (io) {
     io.to(`user:${ride.clientId}`).emit("corrida_cancelada", ride.id);
@@ -1987,10 +2138,13 @@ router.get("/rides", requireAuth, async (req: Request, res: Response) => {
     // A scoped read must not evict other users' active rides from the shared cache.
     if (!summary) for (const ride of allRides) rides.set(ride.id, ride);
 
+    const busy = viewer.mode === "driver" && Array.from(rides.values()).some(ride =>
+      ride.driverId === viewer.id && (ride.status === "accepted" || ride.status === "in_progress"));
     const visibleRides = req.authUser!.mode === "driver"
       ? allRides.filter((ride) =>
         ride.driverId === req.authUser!.id ||
-        (ride.status === "waiting" && driverCanTakeRide(req.authUser!, ride))
+        (ride.status === "waiting" && driverCanTakeRide(req.authUser!, ride) &&
+          (!offerPlans.has(ride.id) || (!busy && isDriverOnline(viewer.id) && canSeeOffer(offerPlans.get(ride.id), viewer.id))))
       )
       : req.authUser!.mode === "client"
         ? allRides.filter((ride) => ride.clientId === req.authUser!.id)

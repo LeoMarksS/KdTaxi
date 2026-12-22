@@ -1,3 +1,5 @@
+import { initializeRideDispatch } from "./lib/ride-dispatch";
+import { restoreRideDispatch } from "./routes/taxi";
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
 import app from "./app";
@@ -149,7 +151,9 @@ io.on("connection", (socket) => {
 
 initializeFinance()
   .then(() => initializeNightFares())
+  .then(() => initializeRideDispatch())
   .then(() => initializeAuthStore())
+  .then(() => restoreRideDispatch())
   .then(() => {
     httpServer.listen(port, (err?: Error) => {
       if (err) {

@@ -1,3 +1,4 @@
+import { capturePickupLocation, type PickupLocation } from "@/lib/pickup-location";
 import { Feather, MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import { LinearGradient } from "@/components/CompatLinearGradient";
@@ -56,6 +57,26 @@ export default function ClientHome() {
   } = useApp();
 
   const [origin, setOrigin] = useState("");
+  const [pickup, setPickup] = useState<PickupLocation | null>(null);
+  const [locating, setLocating] = useState(false);
+  const originRevision = useRef(0);
+
+  const confirmPickupLocation = async () => {
+    const revision = originRevision.current;
+    setLocating(true);
+    try {
+      const position = await capturePickupLocation();
+      if (!position) {
+        Alert.alert("Localização indisponível", "Você pode seguir com o endereço digitado.");
+        return;
+      }
+      if (revision === originRevision.current) setPickup(position);
+    } catch {
+      Alert.alert("Localização indisponível", "Confira o GPS ou siga com o endereço digitado.");
+    } finally {
+      setLocating(false);
+    }
+  };
   const [destination, setDestination] = useState("");
   const [payment, setPayment] = useState<"pix" | "dinheiro">("dinheiro");
   const [vehicleType, setVehicleType] = useState<VehicleType>("car");
@@ -92,6 +113,7 @@ export default function ClientHome() {
   useEffect(() => {
     if (prevActiveRideRef.current != null && activeRide == null) {
       setOrigin("");
+      setPickup(null);
       setDestination("");
       setPriceResult(null);
     }
@@ -149,7 +171,7 @@ export default function ClientHome() {
     setLoading(true);
     try {
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
-      const ride = await requestRide(origin.trim(), destination.trim(), payment, vehicleType, priceResult.price);
+      const ride = await requestRide(origin.trim(), destination.trim(), payment, vehicleType, priceResult.price, pickup ?? undefined);
       if (!ride) {
         setPriceResult(await lookupPrice(destination.trim(), vehicleType));
         Alert.alert(
@@ -439,10 +461,18 @@ export default function ClientHome() {
                 <View style={s.inputRow}>
                   <View style={[s.inputDot, { backgroundColor: colors.statusAccepted }]} />
                   <TextInput
-                    style={s.input} value={origin} onChangeText={setOrigin}
+                    style={s.input} value={origin} onChangeText={value => { originRevision.current++; setOrigin(value); setPickup(null); }}
                     placeholder="Local de origem" placeholderTextColor={colors.mutedForeground}
                   />
                 </View>
+
+                <TouchableOpacity disabled={locating || loading} accessibilityRole="button"
+                  style={{ paddingVertical: 12 }}
+                  onPress={() => pickup ? setPickup(null) : void confirmPickupLocation()}>
+                  <Text style={{ color: colors.primary }}>
+                    {locating ? "Buscando localização…" : pickup ? "Localização confirmada · Remover" : "Confirmar minha localização como embarque"}
+                  </Text>
+                </TouchableOpacity>
 
                 <View style={s.connector}><View style={s.connLine} /></View>
 
@@ -549,7 +579,7 @@ export default function ClientHome() {
                 <TouchableOpacity
                   style={[s.confirmBtn, { backgroundColor: vehicleAccent, opacity: !origin.trim() || !destination.trim() || !priceResult || priceLookingUp ? 0.5 : 1 }]}
                   onPress={handleRequest}
-                  disabled={loading || !origin.trim() || !destination.trim() || !priceResult || priceLookingUp}
+                  disabled={locating || loading || !origin.trim() || !destination.trim() || !priceResult || priceLookingUp}
                 >
                   {loading ? (
                     <ActivityIndicator color="#000" size="small" />
