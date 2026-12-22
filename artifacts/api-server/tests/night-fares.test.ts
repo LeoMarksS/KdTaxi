@@ -51,7 +51,7 @@ test("tarifa usa o fuso local e os limites exatos, inclusive janela que cruza a 
     assert.equal(validNightFares({ ...s, ...change }), false);
 });
 
-test("API configura horário, aplica tarifa por categoria, mantém preço solicitado e impede confirmação desatualizada", async () => {
+test("API configura horário, aplica tarifa por categoria, mantém preço solicitado e controla ofertas por proximidade", async () => {
   const pg = new PGlite();
   const local = drizzle(pg);
   for (const table of [
@@ -82,33 +82,35 @@ test("API configura horário, aplica tarifa por categoria, mantém preço solici
   await initializeNightFares(schema.db);
   await initializeNightFares(schema.db);
   await initializeFinance(schema.db);
+  const { initializeRideDispatch, canSeeOffer } =
+    await import("../src/lib/ride-dispatch");
+  await initializeRideDispatch();
   const now = new Date();
   for (const [id, mode, token] of [
     ["admin", "admin", "a"],
     ["client", "client", "b"],
+    ["near", "driver", "c"],
+    ["far", "driver", "d"],
+    ["no-gps", "driver", "e"],
   ]) {
-    await local
-      .insert(schema.users)
-      .values({
-        id,
-        mode,
-        name: id,
-        phone: id,
-        passwordHash: "unused",
-        active: true,
-        isOnline: false,
-        approvalStatus: "approved",
-        rating: 0,
-        rideCount: 0,
-        createdAt: now,
-      });
-    await local
-      .insert(schema.sessions)
-      .values({
-        token: token.repeat(64),
-        userId: id,
-        expiresAt: Date.now() + 100000,
-      });
+    await local.insert(schema.users).values({
+      id,
+      mode,
+      name: id,
+      phone: id,
+      passwordHash: "unused",
+      active: true,
+      isOnline: false,
+      approvalStatus: "approved",
+      rating: 0,
+      rideCount: 0,
+      createdAt: now,
+    });
+    await local.insert(schema.sessions).values({
+      token: token.repeat(64),
+      userId: id,
+      expiresAt: Date.now() + 100000,
+    });
   }
   await local.insert(schema.pricingRules).values([
     {
@@ -231,6 +233,118 @@ test("API configura horário, aplica tarifa por categoria, mantém preço solici
         (await pg.query("SELECT count(*) FROM night_fare_audit")).rows[0].count,
       ),
       3,
+    );
+    assert.equal(
+      (await req("/admin/ride-dispatch", "GET", undefined, "b")).status,
+      403,
+    );
+    assert.equal(
+      (
+        await req("/admin/ride-dispatch", "PUT", {
+          enabled: true,
+          groupSize: 1,
+          waitSeconds: 5,
+        })
+      ).status,
+      200,
+    );
+    for (const [id, token] of [
+      ["near", "c"],
+      ["far", "d"],
+      ["no-gps", "e"],
+    ]) {
+      assert.equal(
+        (
+          await req(
+            `/users/${id}/availability`,
+            "POST",
+            { online: true },
+            token,
+          )
+        ).status,
+        200,
+      );
+    }
+    assert.equal(
+      (
+        await req(
+          "/driver/location",
+          "PUT",
+          { latitude: 100, longitude: 0 },
+          "c",
+        )
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await req(
+          "/driver/location",
+          "PUT",
+          { latitude: -8.01, longitude: -35 },
+          "d",
+        )
+      ).status,
+      204,
+    );
+    assert.equal(
+      (
+        await req(
+          "/driver/location",
+          "PUT",
+          { latitude: -8.001, longitude: -35 },
+          "c",
+        )
+      ).status,
+      204,
+    );
+
+    const nearby = await req(
+      "/request-ride",
+      "POST",
+      {
+        ...body,
+        pickup: { latitude: -8, longitude: -35 },
+      },
+      "b",
+    );
+    assert.equal(nearby.status, 200);
+    const offered = await nearby.json();
+    assert.equal(offered.pickup, undefined);
+    const [{ plan }] = (
+      await pg.query<{ plan: import("../src/lib/ride-dispatch").OfferPlan }>(
+        "SELECT plan FROM ride_dispatch_plans WHERE ride_id=$1",
+        [offered.id],
+      )
+    ).rows;
+    assert.deepEqual(plan.driverIds, ["near", "far"]);
+    assert.equal(canSeeOffer(plan, "far", plan.startedAt + 4999), false);
+    assert.equal(canSeeOffer(plan, "far", plan.startedAt + 5000), true);
+    assert.equal(canSeeOffer(plan, "near", plan.startedAt + 5000), true);
+    assert.equal(canSeeOffer(plan, "no-gps", plan.startedAt + 9999), false);
+    assert.equal(canSeeOffer(plan, "no-gps", plan.startedAt + 10000), true);
+    for (const token of ["d", "e"]) {
+      const visible = await (
+        await req("/rides?scope=active", "GET", undefined, token)
+      ).json();
+      assert(!visible.some((item: { id: string }) => item.id === offered.id));
+      assert.equal(
+        (await req("/accept-ride", "POST", { rideId: offered.id }, token))
+          .status,
+        403,
+      );
+    }
+    const visible = await (
+      await req("/rides?scope=active", "GET", undefined, "c")
+    ).json();
+    assert(visible.some((item: { id: string }) => item.id === offered.id));
+    assert.equal(
+      (await req("/accept-ride", "POST", { rideId: offered.id }, "c")).status,
+      200,
+    );
+    assert.equal(
+      (await req("/accept-ride", "POST", { rideId: offered.id }, "d")).status,
+      409,
     );
   } finally {
     server.closeAllConnections();

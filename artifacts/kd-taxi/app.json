@@ -56,6 +56,14 @@
           "backgroundColor": "#0D0D0D"
         }
       ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "O KD TAXI usa sua localização para confirmar o embarque ou priorizar corridas próximas enquanto você dirige online.",
+          "locationAlwaysAndWhenInUsePermission": false,
+          "locationAlwaysPermission": false
+        }
+      ],
       "expo-font",
       "expo-web-browser",
       [
