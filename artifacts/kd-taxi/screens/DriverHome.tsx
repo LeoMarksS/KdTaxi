@@ -164,7 +164,7 @@ export default function DriverHome() {
   const {
     user, isDriverOnline, setDriverOnline, activeRides, pendingRides,
     acceptRide, declineRide, startRide, finishRide, logout, unreadByRide,
-    myRides, fetchMyRides, cancelSoundAlerts,
+    myRides, fetchMyRides, myRidesPage, cancelSoundAlerts,
   } = useApp();
 
   const [declinedIds, setDeclinedIds] = useState<Set<string>>(new Set());
@@ -233,7 +233,7 @@ export default function DriverHome() {
 
   const visiblePending = pendingRides.filter((r) => !declinedIds.has(r.id));
   const declinedRides = pendingRides.filter((r) => declinedIds.has(r.id));
-  const totalEarned = myRides.reduce((sum, r) => sum + (r.price ?? 0), 0);
+  const totalEarned = myRidesPage.totalValue;
   const rating = user?.rating ?? 0;
   const rideCount = user?.rideCount ?? 0;
 
@@ -563,7 +563,7 @@ export default function DriverHome() {
             <Text style={s.statLabel}>Total ganho</Text>
           </TouchableOpacity>
           <View style={s.statCard}>
-            <Text style={[s.statValue, { color: colors.primary }]}>{myRides.length}</Text>
+            <Text style={[s.statValue, { color: colors.primary }]}>{myRidesPage.total}</Text>
             <Text style={s.statLabel}>Corridas</Text>
           </View>
           <View style={[s.statCard, { backgroundColor: colors.primary + "18", borderColor: colors.primary + "44" }]}>
@@ -643,7 +643,7 @@ export default function DriverHome() {
                 <TouchableOpacity style={s.historyToggle} onPress={() => setShowHistory((v) => !v)}>
                   <View>
                     <Text style={s.historyTitle}>Histórico de corridas</Text>
-                    <Text style={s.historySubtitle}>{myRides.length} corrida{myRides.length !== 1 ? "s" : ""} concluída{myRides.length !== 1 ? "s" : ""}</Text>
+                    <Text style={s.historySubtitle}>{myRidesPage.total} corrida{myRidesPage.total !== 1 ? "s" : ""} concluída{myRidesPage.total !== 1 ? "s" : ""}</Text>
                   </View>
                   <Feather name={showHistory ? "chevron-up" : "chevron-down"} size={20} color={colors.mutedForeground} />
                 </TouchableOpacity>
@@ -662,7 +662,7 @@ export default function DriverHome() {
                         <Feather name={showAmount ? "eye" : "eye-off"} size={14} color={colors.statusAccepted + "88"} />
                       </View>
                     </TouchableOpacity>
-                    {myRides.map((ride) => (
+                    {myRides.slice(0, 5).map((ride) => (
                       <View key={ride.id} style={s.historyCard}>
                         <Text style={s.historyClient}>Passageiro: {ride.clientName}</Text>
                         <Text style={s.historyRoute}>{ride.origin} → {ride.destination}</Text>
@@ -678,6 +678,9 @@ export default function DriverHome() {
                         </View>
                       </View>
                     ))}
+                      <TouchableOpacity onPress={() => router.push('/my-rides')} style={{ padding: 16, alignItems: 'center' }} accessibilityRole="button">
+                        <Text style={{ color: colors.primary, fontWeight: '600' }}>Ver todas as corridas</Text>
+                      </TouchableOpacity>
                   </View>
                 )}
               </View>

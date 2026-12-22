@@ -14,11 +14,11 @@ import { UserAvatar } from "@/components/UserAvatar";
 export default function MyRidesScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
-  const { user, myRides, fetchMyRides } = useApp();
-  const [loading, setLoading] = React.useState(true);
+  const { user, myRides, fetchMyRides, myRidesPage } = useApp();
+  const loading = myRidesPage.loading;
 
   useEffect(() => {
-    fetchMyRides().then(() => setLoading(false));
+    void fetchMyRides();
   }, []);
 
   const isDriver = user?.mode === "driver";
@@ -100,19 +100,25 @@ export default function MyRidesScreen() {
         <Text style={s.headerTitle}>Minhas corridas</Text>
         {!loading && myRides.length > 0 && (
           <View style={s.headerCount}>
-            <Text style={s.headerCountText}>{myRides.length}</Text>
+            <Text style={s.headerCountText}>{myRidesPage.total}</Text>
           </View>
         )}
       </View>
 
-      {loading ? (
+      {myRidesPage.error && (
+        <TouchableOpacity onPress={() => void fetchMyRides(myRidesPage.retryOlder)} style={{ padding: 16 }} accessibilityRole="button">
+          <Text style={{ color: colors.destructive, textAlign: 'center' }}>{myRidesPage.error}</Text>
+          <Text style={{ color: colors.primary, textAlign: 'center', marginTop: 6 }}>Tentar novamente</Text>
+        </TouchableOpacity>
+      )}
+      {loading && myRides.length === 0 ? (
         <View style={s.empty}>
           <ActivityIndicator color={colors.primary} size="large" />
         </View>
       ) : myRides.length === 0 ? (
         <View style={s.empty}>
           <MaterialCommunityIcons name="car-outline" size={56} color={colors.mutedForeground} />
-          <Text style={s.emptyText}>Nenhuma corrida ainda</Text>
+          <Text style={s.emptyText}>{myRidesPage.error ? "Histórico indisponível" : "Nenhuma corrida ainda"}</Text>
           <Text style={s.emptySub}>
             {isDriver
               ? "Suas corridas finalizadas aparecerão aqui."
@@ -123,6 +129,20 @@ export default function MyRidesScreen() {
         <FlatList
           style={s.list}
           data={myRides}
+          refreshing={loading && !myRidesPage.retryOlder}
+          onRefresh={() => void fetchMyRides()}
+          onEndReachedThreshold={0.25}
+          onEndReached={() => { if (!loading && !myRidesPage.error && myRidesPage.nextCursor) void fetchMyRides(true); }}
+          ListFooterComponent={
+            <View style={{ padding: 18, alignItems: 'center', gap: 10 }}>
+              {loading ? <ActivityIndicator color={colors.primary} /> : myRidesPage.nextCursor ? (
+                <TouchableOpacity onPress={() => void fetchMyRides(true)} accessibilityRole="button" style={{ padding: 12 }}>
+                  <Text style={{ color: colors.primary, fontWeight: '600' }}>Carregar mais corridas</Text>
+                </TouchableOpacity>
+              ) : <Text style={{ color: colors.mutedForeground }}>Todas as corridas carregadas.</Text>}
+              <Text style={{ color: colors.mutedForeground }}>{myRides.length} de {myRidesPage.total} corridas</Text>
+            </View>
+          }
           keyExtractor={(r) => r.id}
           contentContainerStyle={{ paddingTop: 12, paddingBottom: Platform.OS === "web" ? 24 : insets.bottom + 24 }}
           renderItem={({ item: ride }) => {
