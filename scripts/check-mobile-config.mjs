@@ -19,4 +19,5 @@ const sounds = config.plugins.find(p => Array.isArray(p) && p[0] === 'expo-notif
 for (const sound of ['ride_alert.wav', 'chat_message.wav']) {
   if (!sounds.some(p => p.endsWith('/' + sound)) || !existsSync(resolve(app, 'assets/sounds', sound))) fail(`som ausente: ${sound}`);
 }
-console.log('Projeto Expo, API, Firebase e sons conferidos.');
+if (!pkg.dependencies['expo-secure-store'] || !config.plugins.some(p => p === 'expo-secure-store' || (Array.isArray(p) && p[0] === 'expo-secure-store' && p[1]?.configureAndroidBackup !== false))) fail('armazenamento protegido ausente');
+console.log('Projeto Expo, API, Firebase, armazenamento protegido e sons conferidos.');

@@ -7,6 +7,7 @@ import { db, users as dbUsers, sessions as dbSessions, rides as dbRides, chatMes
 import { and, asc, desc, eq, getTableColumns, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { Server as SocketIOServer } from "socket.io";
 
+import { getRideHistoryPage, parseRideHistoryQuery } from "../lib/ride-history";
 import { getAdminUsers, parseAdminUsersQuery } from "../lib/admin-users";
 import { getChatPage, parseChatPage, loadActiveRideRecords } from "../lib/chat-pages";
 import { clearTestData } from "../lib/clear-test-data";
@@ -1961,6 +1962,12 @@ router.post("/rides/:id/rate", requireAuth, async (req: Request, res: Response) 
 
 // GET /rides – consulta o Neon e mantém as regras de visibilidade por perfil.
 router.get("/rides", requireAuth, async (req: Request, res: Response) => {
+  if (req.query.scope !== undefined && req.query.scope !== 'active') {
+    res.status(400).json({ error: 'Filtro de corridas inválido.' }); return;
+  }
+  if (req.query.currentRideId !== undefined && (typeof req.query.currentRideId !== 'string' || !req.query.currentRideId || req.query.currentRideId.length > 100)) {
+    res.status(400).json({ error: 'Referência de corrida inválida.' }); return;
+  }
   try {
     const viewer = req.authUser!;
     const scope = viewer.mode === 'client' ? eq(dbRides.clientId, viewer.id)
@@ -1971,7 +1978,10 @@ router.get("/rides", requireAuth, async (req: Request, res: Response) => {
     const columns = getTableColumns(dbRides);
     const query = db.select(summary ? { ...columns,
       clientPhoto: sql<string | null>`null`, driverPhoto: sql<string | null>`null`,
-    } : columns).from(dbRides).where(scope).orderBy(desc(dbRides.createdAt), desc(dbRides.id));
+    } : columns).from(dbRides).where(and(scope, req.query.scope === 'active'
+      ? or(inArray(dbRides.status, ['waiting', 'accepted', 'in_progress']),
+        typeof req.query.currentRideId === 'string' ? eq(dbRides.id, req.query.currentRideId) : undefined)
+      : undefined)).orderBy(desc(dbRides.createdAt), desc(dbRides.id));
     const records = summary ? await query.limit(6) : await query;
     const allRides = records.map(rideFromRecord);
     // A scoped read must not evict other users' active rides from the shared cache.
@@ -1995,6 +2005,18 @@ router.get("/rides", requireAuth, async (req: Request, res: Response) => {
     console.error("[rides] Erro ao consultar corridas no Neon:");
     res.status(500).json({ error: "Não foi possível consultar as corridas" });
   }
+});
+
+// Paged history for new apps; the legacy array route below remains compatible.
+router.get('/users/:id/rides/page', requireAuth, async (req: Request, res: Response) => {
+  if (req.authUser!.id !== req.params.id && req.authUser!.mode !== 'admin') {
+    res.status(403).json({ error: 'Acesso negado' }); return;
+  }
+  let before: ReturnType<typeof parseRideHistoryQuery>;
+  try { before = parseRideHistoryQuery(req.query); }
+  catch { res.status(400).json({ error: 'Página de corridas inválida.' }); return; }
+  const page = await getRideHistoryPage(req.params.id as string, before);
+  res.json({ rides: page.records.map(r => rideForViewer(rideFromRecord(r), req.authUser!)), nextCursor: page.nextCursor, summary: page.summary });
 });
 
 // GET /users/:id/rides – histórico persistido no Neon; self or admin only

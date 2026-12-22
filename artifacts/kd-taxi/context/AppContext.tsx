@@ -1,3 +1,5 @@
+import { sessionStorage } from "@/lib/session-storage";
+import { createRideHistoryPager, type HistoryState } from "@/lib/ride-history-pages";
 import { mergeChatMessages, compareChatMessages } from "@/lib/chat-history";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { AppState, Platform } from "react-native";
@@ -162,7 +164,8 @@ interface AppContextValue {
   allUsers: User[];
   pricing: PriceRule[];
   myRides: Ride[];
-  fetchMyRides: () => Promise<void>;
+  fetchMyRides: (older?: boolean) => Promise<void>;
+  myRidesPage: Omit<HistoryState<Ride>, "rides">;
   adminStats: AdminStats | null;
   refreshAdminData: () => Promise<void>;
   refreshAdminStats: () => Promise<void>;
@@ -233,6 +236,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [allUsers, setAllUsers] = useState<User[]>([]);
   const [pricing, setPricing] = useState<PriceRule[]>([]);
   const [myRides, setMyRides] = useState<Ride[]>([]);
+  const [myRidesPage, setMyRidesPage] = useState<Omit<HistoryState<Ride>, 'rides'>>({ nextCursor: null, loading: false, total: 0, totalValue: 0, retryOlder: false });
+  const historyPagerRef = useRef<ReturnType<typeof createRideHistoryPager<Ride>> | null>(null);
   const [adminStats, setAdminStats] = useState<AdminStats | null>(null);
   const [finishedRideToRate, setFinishedRideToRate] = useState<Ride | null>(null);
   const socketRef = useRef<Socket | null>(null);
@@ -270,7 +275,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const [storedUser, storedToken, storedOnline, storedRide] =
           await Promise.all([
             AsyncStorage.getItem("kd_user").catch(() => null),
-            AsyncStorage.getItem("kd_token").catch(() => null),
+            sessionStorage.read(),
             AsyncStorage.getItem("kd_driver_online").catch(() => null),
             AsyncStorage.getItem("kd_active_ride").catch(() => null),
           ]);
@@ -300,6 +305,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (restoredUser && storedToken) {
           tokenRef.current = storedToken;
           setTokenState(storedToken);
+          userRef.current = restoredUser;
           setUserState(restoredUser);
         } else {
           tokenRef.current = null;
@@ -307,13 +313,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           setUserState(null);
           await Promise.all([
             AsyncStorage.removeItem("kd_user").catch(() => {}),
-            AsyncStorage.removeItem("kd_token").catch(() => {}),
+            sessionStorage.clear().catch(() => { console.warn("Não foi possível limpar a sessão salva."); }),
           ]);
         }
 
-        setDriverOnlineState(storedOnline === "true");
+        setDriverOnlineState(!!restoredUser && !!storedToken && storedOnline === "true");
 
-        if (storedRide) {
+        if (storedRide && restoredUser && storedToken) {
           try {
             const parsedRide = JSON.parse(storedRide) as Ride;
             setActiveRide(
@@ -339,30 +345,50 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const setToken = useCallback((t: string | null) => {
-    tokenRef.current = t;
-    setTokenState(t);
-    if (t) AsyncStorage.setItem("kd_token", t);
-    else AsyncStorage.removeItem("kd_token");
-  }, []);
-
-  // Authenticated fetch helper: attaches the bearer token to every request.
-  // If the server says the session is no longer valid (e.g. it restarted and
-  // lost its in-memory sessions), clear local auth state so the app returns
-  // to the login screen instead of silently failing every request forever.
-  const authFetch = useCallback(async (path: string, init: RequestInit = {}) => {
-    const headers = new Headers(init.headers);
-    if (tokenRef.current) headers.set("Authorization", `Bearer ${tokenRef.current}`);
-    const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
-    if (res.status === 401 && tokenRef.current) {
+  const setToken = useCallback(async (t: string | null) => {
+    if (t) {
+      await sessionStorage.write(t);
+      tokenRef.current = t;
+      setTokenState(t);
+    } else {
       tokenRef.current = null;
       setTokenState(null);
-      AsyncStorage.removeItem("kd_token");
+      try { await sessionStorage.clear(); }
+      catch { console.warn("Não foi possível limpar completamente o login salvo."); }
+    }
+  }, []);
+
+  // A late response from an old session must not log out a newly signed-in user.
+  const authFetch = useCallback(async (path: string, init: RequestInit = {}) => {
+    const requestToken = tokenRef.current;
+    const headers = new Headers(init.headers);
+    if (requestToken) headers.set("Authorization", `Bearer ${requestToken}`);
+    const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    if (res.status === 401 && requestToken && tokenRef.current === requestToken) {
+      void setToken(null);
+      userRef.current = null;
       setUserState(null);
-      AsyncStorage.removeItem("kd_user");
+      historyPagerRef.current?.reset();
+      setActiveRide(null); setActiveRides([]); setPendingRides([]);
+      setChatMessagesByRide({}); setUnreadByRide({}); setDriverOnlineState(false);
+      setFinishedRideToRate(null);
+      void AsyncStorage.removeItem("kd_user").catch(() => {});
     }
     return res;
-  }, []);
+  }, [setToken]);
+
+  if (!historyPagerRef.current) historyPagerRef.current = createRideHistoryPager<Ride>(
+    () => userRef.current && tokenRef.current ? `${userRef.current.id}:${tokenRef.current}` : null,
+    async before => {
+      const id = userRef.current!.id;
+      const query = before ? `?before=${encodeURIComponent(before)}` : '';
+      const res = await authFetch(`/users/${encodeURIComponent(id)}/rides/page${query}`);
+      if (!res.ok) throw new Error('history_request_failed');
+      return res.json();
+    },
+    ({ rides, ...state }) => { setMyRides(rides); setMyRidesPage(state); },
+  );
+  const fetchMyRides = useCallback(async (older = false) => { await historyPagerRef.current!.load(older); }, []);
 
   // Persist active ride
   useEffect(() => {
@@ -374,6 +400,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [activeRide]);
 
   const setUser = useCallback((u: User | null) => {
+    userRef.current = u;
     setUserState(u);
     if (u) {
       void AsyncStorage.setItem("kd_user", JSON.stringify(getPersistedUser(u))).catch((error: unknown) => {
@@ -430,7 +457,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
     }
     if (online) {
-      authFetch(`/rides`)
+      authFetch(`/rides?scope=active`)
         .then((r) => (r.ok ? r.json() : []))
         .then((allRides: Ride[]) => {
           const currentUser = userRef.current;
@@ -512,7 +539,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (data.user?.mode === "admin") {
         return { ok: false, error: "A administração está disponível no painel web do KD TAXI." };
       }
-      setToken(data.token);
+      try { await setToken(data.token); }
+      catch { return { ok: false, error: "Não foi possível proteger o login neste aparelho. Tente entrar novamente." }; }
       setUser(data.user as User);
       return { ok: true };
     } catch {
@@ -537,7 +565,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) return { ok: false, error: data.error ?? "Erro ao criar conta." };
-      setToken(data.token);
+      try { await setToken(data.token); }
+      catch { return { ok: false, error: "Conta criada, mas não foi possível salvar o login protegido. Entre com seu telefone e senha." }; }
       setUser(data.user as User);
       return { ok: true };
     } catch {
@@ -675,7 +704,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        const res = await authFetch(`/rides`);
+        const previousRideId = activeRideRef.current?.id;
+        const currentQuery = previousRideId ? `&currentRideId=${encodeURIComponent(previousRideId)}` : '';
+        const res = await authFetch(`/rides?scope=active${currentQuery}`);
         if (!res.ok) return;
         const all: Ride[] = await res.json();
 
@@ -803,13 +834,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const me = userRef.current;
       if (me?.mode === "driver" && me?.id === ride.driverId) {
         setActiveRides((prev) => prev.filter((r) => r.id !== ride.id));
-        setMyRides((prev) => [ride, ...prev.filter((r) => r.id !== ride.id)]);
+        void fetchMyRides();
         setFinishedRideToRate(ride);
         scheduleLocalNotification("Corrida finalizada!", "Avalie sua experiência");
       } else if (me?.id === ride.clientId) {
         setActiveRide(null);
         setFinishedRideToRate(ride);
-        setMyRides((prev) => [ride, ...prev.filter((r) => r.id !== ride.id)]);
+        void fetchMyRides();
         scheduleLocalNotification("Corrida finalizada!", "Avalie sua experiência");
       }
     });
@@ -851,7 +882,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       soundTimersRef.current.forEach(clearTimeout);
       soundTimersRef.current = [];
     };
-  }, [user, token, authFetch, markReadThrough, fetchChatHistory]);
+  }, [user, token, authFetch, markReadThrough, fetchChatHistory, fetchMyRides]);
 
   const requestRide = useCallback(async (
     origin: string,
@@ -936,13 +967,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setActiveRide(null);
       setActiveRides((prev) => prev.filter((r) => r.id !== rideId));
       setFinishedRideToRate(ride);
-      setMyRides((prev) => [ride, ...prev.filter((r) => r.id !== ride.id)]);
+      void fetchMyRides();
       setChatMessagesByRide((prev) => { const next = { ...prev }; delete next[rideId]; return next; });
       return true;
     } catch {
       return false;
     }
-  }, [authFetch]);
+  }, [authFetch, fetchMyRides]);
 
   const cancelRide = useCallback(async (rideId: string): Promise<boolean> => {
     try {
@@ -989,7 +1020,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       authFetch(`/logout`, { method: "POST" }).catch(() => {});
     }
     setUser(null);
-    setToken(null);
+    void setToken(null);
+    historyPagerRef.current?.reset();
     setActiveRide(null);
     setActiveRides([]);
     setPendingRides([]);
@@ -1023,14 +1055,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (res.ok) setAdminStats(await res.json());
     } catch {}
   }, [authFetch]);
-
-  const fetchMyRides = useCallback(async () => {
-    if (!user) return;
-    try {
-      const res = await authFetch(`/users/${user.id}/rides`);
-      if (res.ok) setMyRides(await res.json());
-    } catch {}
-  }, [user, authFetch]);
 
   const refreshPricing = useCallback(async () => {
     const res = await authFetch(`/pricing`);
@@ -1145,7 +1169,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       socket: socketRef.current,
       requestRide, acceptRide, declineRide, startRide, finishRide, cancelRide, rateRide, cancelSoundAlerts,
       logout, allRides, allUsers, pricing,
-      myRides, fetchMyRides,
+      myRides, fetchMyRides, myRidesPage,
       adminStats, refreshAdminData, refreshAdminStats, refreshPricing,
       setPricingRule, deletePricingRule, lookupPrice,
       finishedRideToRate, clearFinishedRideToRate: () => setFinishedRideToRate(null),

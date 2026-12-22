@@ -21,3 +21,5 @@ test('bloqueia projeto Expo antigo', () => assert.throws(fixture(edit => edit('a
 test('bloqueia SDK antigo', () => assert.throws(fixture(edit => edit('package.json', o => o.devDependencies.expo = '~57.0.24')), /Expo 58/));
 test('bloqueia API divergente', () => assert.throws(fixture(edit => edit('eas.json', o => o.build.preview.env.EXPO_PUBLIC_DOMAIN = 'localhost')), /API divergente/));
 test('bloqueia som ausente no arquivo enviado', () => assert.throws(fixture((edit, app) => unlinkSync(resolve(app, 'assets/sounds/chat_message.wav'))), /som ausente/));
+
+test('bloqueia APK sem plugin de armazenamento protegido', () => assert.throws(fixture(edit => edit('app.json', o => o.expo.plugins = o.expo.plugins.filter(p => (Array.isArray(p) ? p[0] : p) !== 'expo-secure-store'))), /armazenamento protegido ausente/));
